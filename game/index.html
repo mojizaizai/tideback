@@ -1,0 +1,1149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TIDEBACK — Village on a Turtle</title>
+<style>
+  html,body{margin:0;padding:0;background:#050914;height:100%;overflow:hidden}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+        background:radial-gradient(120% 120% at 50% 30%,#0a1430 0%,#050914 70%)}
+  canvas{display:block;border-radius:6px;box-shadow:0 24px 80px rgba(0,0,0,.65),0 0 0 1px rgba(140,190,255,.14)}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   TIDEBACK — Village on a Turtle
+   An open-world night-sea voyage. You are the keeper of a village
+   built on the shell of a colossal sea turtle. Rescue the castaways,
+   gather moon-pearls from the deep, and sail through the Dawn Gate
+   before the night runs out. Pure canvas, no libraries, no network.
+   ============================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const VW = 1280, VH = 720;
+
+function fit(){
+  const s = Math.min(innerWidth / VW, innerHeight / VH);
+  cv.style.width  = Math.floor(VW * s) + 'px';
+  cv.style.height = Math.floor(VH * s) + 'px';
+}
+addEventListener('resize', fit); fit();
+
+/* ---------- deterministic rng so the world is the same every visit ---------- */
+let seed = 20261226;
+function rnd(){ seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+function rr(a,b){ return a + rnd() * (b - a); }
+function clamp(v,a,b){ return v < a ? a : v > b ? b : v; }
+function lerp(a,b,t){ return a + (b - a) * t; }
+function dist2(ax,ay,bx,by){ const dx=ax-bx, dy=ay-by; return dx*dx + dy*dy; }
+
+/* ---------- world layout ---------- */
+const WORLD_W = 16800;          // open sea, west lantern shallows -> east dawn gate
+const SEABED  = 1480;           // y of the deep floor (surface is y=0, sky is negative)
+const GATE_X  = 15600;
+const NEED_PEARLS = 10, NEED_RESCUE = 6, NIGHT_SECONDS = 420;
+
+const ZONES = [
+  { x0:0,     x1:3400,  name:'Lantern Shallows', sub:'where the village lights its lamps' },
+  { x0:3400,  x1:7000,  name:'Kelp Forest',      sub:'green towers, drifting bells' },
+  { x0:7000,  x1:10800, name:'The Sunken City',  sub:'a drowned capital still keeping its pearls' },
+  { x0:10800, x1:14200, name:'Storm Reach',      sub:'rain, gusts and things with arms' },
+  { x0:14200, x1:16800, name:'Dawn Gate Approach', sub:'the sky is already changing' },
+];
+function zoneAt(x){ for (const z of ZONES) if (x >= z.x0 && x < z.x1) return z; return ZONES[ZONES.length-1]; }
+
+/* islands: x centre, half-width, peak height above water; some carry a castaway */
+const ISLANDS = [
+  { x:1500,  w:340, h:120, pine:5, castaway:false },
+  { x:2950,  w:260, h:86,  pine:3, castaway:true,  name:'Mina' },
+  { x:4700,  w:200, h:64,  pine:2, castaway:true,  name:'Old Tam' },
+  { x:6400,  w:380, h:140, pine:7, castaway:false },
+  { x:8300,  w:240, h:78,  pine:3, castaway:true,  name:'Pell' },
+  { x:10100, w:300, h:104, pine:5, castaway:true,  name:'Sister June' },
+  { x:11800, w:210, h:70,  pine:2, castaway:true,  name:'Kito' },
+  { x:13400, w:330, h:118, pine:6, castaway:false },
+  { x:14700, w:230, h:82,  pine:3, castaway:true,  name:'The Cartographer' },
+];
+/* moon-pearls in the deep (14 placed, 10 needed) */
+const PEARL_SPOTS = [
+  [2100,420],[3300,760],[4300,520],[5400,980],[6100,640],[7200,860],
+  [7900,480],[8800,1120],[9600,700],[10400,1240],[11200,560],[12300,940],
+  [13100,680],[14000,1080],
+];
+const pearls = PEARL_SPOTS.map(([x,y],i)=>({ x, y, got:false, ph: rr(0,6.28), id:i }));
+const castaways = ISLANDS.filter(i=>i.castaway).map(i=>({
+  x:i.x, y:-i.h+6, name:i.name, rescued:false, ph: rr(0,6.28), island:i,
+}));
+/* jellyfish: slow bells that sting */
+const jellies = [];
+for (let i=0;i<30;i++){
+  const x = rr(2600, 14600), y = rr(300, 1250);
+  jellies.push({ x, y, bx:x, by:y, r: rr(20,34), ph: rr(0,6.28), hue: rnd()<0.5?0:1, stun:0 });
+}
+/* kraken arms in Storm Reach */
+const tentacles = [11100,11750,12400,13050,13700].map((x,i)=>({
+  x, ph: i*1.7, up:0, warn:0,
+}));
+/* scenery scatter */
+const stars = Array.from({length:340},()=>({ x:rnd(), y:rnd()*0.72, r:rr(0.6,2.1), tw:rr(0,6.28) }));
+const kelp = [];
+for (let x=3550;x<6950;x+=rr(46,110)) kelp.push({ x, h:rr(520,1180), ph:rr(0,6.28), w:rr(9,17) });
+const ruins = [];
+for (let x=7150;x<10750;x+=rr(210,420))
+  ruins.push({ x, h:rr(300,880), w:rr(46,86), broken:rnd()<0.45, arch:rnd()<0.3 });
+const coral = Array.from({length:130},()=>({ x:rr(300,16400), y:SEABED-rr(0,60), r:rr(2,6),
+  c:['#ff9e7d','#ffd166','#7df0d4','#f49ac1'][Math.floor(rnd()*4)], ph:rr(0,6.28) }));
+const plankton = Array.from({length:220},()=>({ x:rr(0,WORLD_W), y:rr(60,1400), r:rr(0.8,2.4), ph:rr(0,6.28) }));
+const ridgeFar  = Array.from({length:90},(_,i)=>({ x:i/89, h:rr(60,240) }));
+const ridgeNear = Array.from({length:90},(_,i)=>({ x:i/89, h:rr(30,150) }));
+const fireflies = Array.from({length:46},()=>({ x:rr(0,WORLD_W), y:rr(-260,-30), ph:rr(0,6.28), sp:rr(4,14) }));
+
+/* ---------- game state ---------- */
+const G = {
+  mode:'title',            // title | play | win | lose
+  t:0, nightLeft:NIGHT_SECONDS,
+  pearls:0, rescued:0, score:0,
+  health:100, stamina:100, hurtCd:0, pulseCd:0, pulse:0,
+  zone:null, zoneBanner:0, toast:'', toastT:0,
+  lightning:0, nextBolt:6, shake:0, muted:false, paused:false,
+  gateOpen:false, endStats:null,
+};
+const turtle = { x:950, y:0, vx:0, vy:0, dir:1, swim:0, blink:0, wake:0 };
+const cam = { x:0, y:-430 };
+const particles = [];
+const keys = {};
+let touchVec = null;
+
+function toast(msg){ G.toast = msg; G.toastT = 4.2; }
+function burst(x,y,n,color,spd,life,size,grav){
+  for (let i=0;i<n;i++){
+    const a = rr(0,6.283), s = rr(spd*0.25, spd);
+    particles.push({ x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s - spd*0.25,
+      life:rr(life*0.5,life), t:0, color, size:rr(size*0.5,size), grav:grav||0 });
+  }
+}
+function resetGame(){
+  G.mode='play'; G.nightLeft=NIGHT_SECONDS; G.pearls=0; G.rescued=0; G.score=0;
+  G.health=100; G.stamina=100; G.hurtCd=0; G.pulseCd=0; G.pulse=0; G.gateOpen=false;
+  G.zone=null; G.zoneBanner=0; G.paused=false; G.endStats=null;
+  pearls.forEach(p=>p.got=false);
+  castaways.forEach(c=>c.rescued=false);
+  jellies.forEach(j=>{ j.x=j.bx; j.y=j.by; j.stun=0; });
+  turtle.x=950; turtle.y=0; turtle.vx=0; turtle.vy=0; turtle.dir=1;
+  particles.length=0;
+  toast('Rescue 6 castaways · gather 10 moon-pearls · reach the Dawn Gate');
+}
+/* ---------- tiny synth: night pad + chimes (starts on first input) ---------- */
+let AC=null, master=null;
+function audioInit(){
+  if (AC) { if (AC.state==='suspended') AC.resume(); return; }
+  try{
+    AC = new (window.AudioContext||window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = G.muted?0:0.5; master.connect(AC.destination);
+    const lp = AC.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=520; lp.connect(master);
+    [110,164.81,220,277.18].forEach((f,i)=>{
+      const o=AC.createOscillator(), g=AC.createGain();
+      o.type=i<2?'sine':'triangle'; o.frequency.value=f; g.gain.value=0.028;
+      const lfo=AC.createOscillator(), lg=AC.createGain();
+      lfo.frequency.value=0.05+i*0.037; lg.gain.value=0.016;
+      lfo.connect(lg); lg.connect(g.gain);
+      o.connect(g); g.connect(lp); o.start(); lfo.start();
+    });
+  }catch(e){ AC=null; }
+}
+function tone(f,dur,type,vol,when){
+  if (!AC || G.muted) return;
+  const t0 = AC.currentTime + (when||0);
+  const o=AC.createOscillator(), g=AC.createGain();
+  o.type=type||'sine'; o.frequency.setValueAtTime(f,t0);
+  g.gain.setValueAtTime(0,t0);
+  g.gain.linearRampToValueAtTime(vol||0.12,t0+0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+  o.connect(g); g.connect(master); o.start(t0); o.stop(t0+dur+0.05);
+}
+const sfx = {
+  pearl(){ const n=[659.25,783.99,987.77,1318.5][G.pearls%4]; tone(n,0.7,'sine',0.14); tone(n*2,0.4,'sine',0.05); },
+  rescue(){ [523.25,659.25,783.99,1046.5].forEach((f,i)=>tone(f,0.8,'triangle',0.11,i*0.11)); },
+  sting(){ tone(98,0.35,'sawtooth',0.10); tone(73.4,0.45,'sawtooth',0.08,0.05); },
+  pulse(){ tone(392,0.9,'sine',0.10); tone(587.33,0.9,'sine',0.06,0.08); },
+  gate(){ [261.63,392,523.25,783.99,1046.5].forEach((f,i)=>tone(f,1.6,'triangle',0.11,i*0.16)); },
+  win(){ [523.25,659.25,783.99,1046.5,1318.5].forEach((f,i)=>tone(f,1.4,'triangle',0.12,i*0.18)); },
+  lose(){ [392,329.63,261.63,196].forEach((f,i)=>tone(f,1.2,'triangle',0.11,i*0.24)); },
+};
+
+/* ---------- input ---------- */
+addEventListener('keydown', e=>{
+  audioInit();
+  const k = e.key.toLowerCase();
+  keys[k]=true;
+  if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+  if (G.mode==='title' && (k==='enter'||k===' ')) resetGame();
+  else if ((G.mode==='win'||G.mode==='lose') && (k==='r'||k==='enter')) resetGame();
+  else if (k==='p' && G.mode==='play') G.paused=!G.paused;
+  else if (k==='m'){ G.muted=!G.muted; if (master) master.gain.value=G.muted?0:0.5; }
+  else if (k==='e' && G.mode==='play' && !G.paused) tryRescue();
+  else if (k===' ' && G.mode==='play' && !G.paused) tryPulse();
+});
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()]=false; });
+cv.addEventListener('pointerdown', e=>{
+  audioInit();
+  if (G.mode==='title'){ resetGame(); return; }
+  if (G.mode==='win'||G.mode==='lose'){ resetGame(); return; }
+  const r=cv.getBoundingClientRect();
+  touchVec={ x:(e.clientX-r.left)/r.width*VW, y:(e.clientY-r.top)/r.height*VH };
+});
+cv.addEventListener('pointermove', e=>{
+  if (!touchVec) return;
+  const r=cv.getBoundingClientRect();
+  touchVec={ x:(e.clientX-r.left)/r.width*VW, y:(e.clientY-r.top)/r.height*VH };
+});
+addEventListener('pointerup', ()=>{ touchVec=null; });
+cv.addEventListener('dblclick', ()=>{ if (G.mode==='play') tryPulse(); });
+
+function tryPulse(){
+  if (G.pulseCd>0) return;
+  G.pulseCd=6; G.pulse=1; sfx.pulse();
+  burst(turtle.x, turtle.y-40, 26, '#ffe9a8', 130, 0.9, 3, 0);
+  for (const j of jellies)
+    if (dist2(j.x,j.y,turtle.x,turtle.y) < 460*460){ j.stun=4; j.x += (j.x<turtle.x?-190:190); }
+}
+function nearCastaway(){
+  for (const c of castaways){
+    if (c.rescued) continue;
+    if (Math.abs(c.x-turtle.x)<300 && turtle.y>-170 && turtle.y<190) return c;
+  }
+  return null;
+}
+function tryRescue(){
+  const c = nearCastaway(); if (!c) return;
+  c.rescued=true; G.rescued++; G.score+=300; sfx.rescue();
+  burst(c.x, c.y-30, 34, '#ffd166', 120, 1.1, 3.4, 60);
+  toast(c.name+' climbs aboard — '+G.rescued+' of '+NEED_RESCUE+' rescued');
+  checkGate();
+}
+function checkGate(){
+  if (!G.gateOpen && G.pearls>=NEED_PEARLS && G.rescued>=NEED_RESCUE){
+    G.gateOpen=true; sfx.gate();
+    toast('The Dawn Gate is open — sail east, keeper!');
+  }
+}
+function hurt(n, why){
+  if (G.hurtCd>0 || G.mode!=='play') return;
+  G.health-=n; G.hurtCd=1.1; G.shake=Math.min(14,G.shake+8); sfx.sting();
+  burst(turtle.x, turtle.y-30, 18, '#ff8fa3', 110, 0.7, 3, 0);
+  toast(why);
+  if (G.health<=0) endGame(false,'The village lanterns went out in the deep.');
+}
+function endGame(won, why){
+  G.mode = won?'win':'lose';
+  G.endStats = { won, why, pearls:G.pearls, rescued:G.rescued,
+    score: G.score + (won? Math.round(G.nightLeft)*5 + Math.round(G.health)*4 : 0),
+    nightLeft: Math.max(0,Math.round(G.nightLeft)) };
+  if (won) sfx.win(); else sfx.lose();
+}
+
+/* ---------- update ---------- */
+function update(dt){
+  G.t += dt;
+  if (G.toastT>0) G.toastT-=dt;
+  if (G.zoneBanner>0) G.zoneBanner-=dt;
+  if (G.shake>0) G.shake=Math.max(0,G.shake-dt*26);
+  if (G.pulse>0) G.pulse=Math.max(0,G.pulse-dt*0.8);
+  for (let i=particles.length-1;i>=0;i--){
+    const p=particles[i]; p.t+=dt;
+    if (p.t>=p.life){ particles.splice(i,1); continue; }
+    p.vy += p.grav*dt; p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+  /* chimney smoke + wake foam, ambient life even on the title screen */
+  if (rnd()<0.35) particles.push({ x:turtle.x-118*turtle.dir, y:turtle.y-196,
+    vx:rr(-6,10), vy:rr(-34,-20), life:rr(1.6,2.6), t:0, color:'rgba(200,214,235,0.5)', size:rr(3,6), grav:-6 });
+  if (Math.abs(turtle.vx)>40 && turtle.y>-60 && rnd()<0.7)
+    particles.push({ x:turtle.x-215*turtle.dir+rr(-16,16), y:rr(-4,7),
+      vx:-turtle.vx*0.35+rr(-14,14), vy:rr(-4,10), life:rr(0.7,1.5), t:0,
+      color:'rgba(220,245,255,0.85)', size:rr(2,5), grav:26 });
+  for (const j of jellies){
+    if (j.stun>0) j.stun-=dt;
+    j.x = j.bx + Math.sin(G.t*0.24+j.ph)*46;
+    j.y = j.by + Math.sin(G.t*0.5+j.ph*2)*30;
+  }
+  for (const tn of tentacles){
+    const cyc = (G.t*0.14 + tn.ph) % 1;               // slow rise-and-sink cycle
+    tn.up = cyc<0.18 ? cyc/0.18 : cyc<0.55 ? 1 : cyc<0.75 ? 1-(cyc-0.55)/0.2 : 0;
+    tn.warn = (cyc>0.86) ? (cyc-0.86)/0.14 : 0;
+  }
+  const inStorm = turtle.x>10800 && turtle.x<14200;
+  if (inStorm){
+    G.nextBolt-=dt;
+    if (G.nextBolt<=0){ G.lightning=1; G.nextBolt=rr(2.5,7); tone(55,0.7,'sawtooth',0.05); }
+  }
+  if (G.lightning>0) G.lightning=Math.max(0,G.lightning-dt*5);
+
+  if (G.mode==='title'){
+    turtle.x = 1500 + Math.sin(G.t*0.05)*260; turtle.y = Math.sin(G.t*0.4)*10;
+    turtle.dir = Math.cos(G.t*0.05)>=0?1:-1; turtle.swim += dt*2.2;
+    cam.x = clamp(turtle.x-560, 0, WORLD_W-VW); cam.y = -452;
+    return;
+  }
+  if (G.mode!=='play' || G.paused) return;
+
+  G.nightLeft -= dt;
+  if (G.nightLeft<=0){ endGame(false,'Dawn broke with the gate still shut.'); return; }
+  if (G.hurtCd>0) G.hurtCd-=dt;
+  if (G.pulseCd>0) G.pulseCd-=dt;
+
+  /* steering */
+  let ax=0, ay=0;
+  if (keys['arrowleft']||keys['a']) ax-=1;
+  if (keys['arrowright']||keys['d']) ax+=1;
+  if (keys['arrowup']||keys['w']) ay-=1;
+  if (keys['arrowdown']||keys['s']) ay+=1;
+  if (touchVec){
+    const dx=touchVec.x-VW/2, dy=touchVec.y-VH/2;
+    if (Math.abs(dx)>36) ax=Math.sign(dx);
+    if (Math.abs(dy)>36) ay=Math.sign(dy);
+  }
+  const sprint = (keys['shift']) && G.stamina>1 && ax!==0;
+  if (sprint) G.stamina=Math.max(0,G.stamina-dt*26);
+  else G.stamina=Math.min(100,G.stamina+dt*(turtle.y<60?15:8));
+  const deep = clamp(turtle.y/900,0,1);
+  const maxVx = (sprint?430:265) * (1-deep*0.22);
+  turtle.vx += ax*(sprint?520:360)*dt;
+  turtle.vx *= Math.pow(0.42,dt);                       // water drag
+  turtle.vx = clamp(turtle.vx,-maxVx,maxVx);
+  if (ax!==0) turtle.dir=ax;
+  /* buoyancy: she wants the surface unless you ask her down */
+  const buoy = turtle.y>0 ? -150 : -turtle.y*3.2;
+  turtle.vy += (ay*330 + buoy)*dt;
+  turtle.vy *= Math.pow(0.30,dt);
+  turtle.vy = clamp(turtle.vy,-235,255);
+  if (inStorm && turtle.y<120) turtle.vx += Math.sin(G.t*0.7)*46*dt;   // gusts
+  turtle.x = clamp(turtle.x + turtle.vx*dt, 260, WORLD_W-200);
+  turtle.y = clamp(turtle.y + turtle.vy*dt, -46, SEABED-120);
+  turtle.swim += dt*(2.1 + Math.abs(turtle.vx)/95);
+  turtle.blink = (G.t%4.6)<0.13 ? 1 : 0;
+
+  /* zone banner */
+  const z = zoneAt(turtle.x);
+  if (z!==G.zone){ G.zone=z; G.zoneBanner=3.4; }
+
+  /* pickups & hazards */
+  for (const p of pearls){
+    if (p.got) continue;
+    if (dist2(p.x,p.y,turtle.x,turtle.y-20) < 150*150){
+      p.got=true; G.pearls++; G.score+=150; sfx.pearl();
+      burst(p.x,p.y,30,'#b8f4ff',130,1.0,3.2,0);
+      toast('Moon-pearl gathered — '+G.pearls+' of '+NEED_PEARLS);
+      checkGate();
+    }
+  }
+  for (const j of jellies){
+    if (j.stun>0) continue;
+    if (dist2(j.x,j.y,turtle.x,turtle.y-10) < (j.r+118)*(j.r+118))
+      hurt(11,'A jelly bell stings the old girl — Space pulses them away.');
+  }
+  for (const tn of tentacles){
+    if (tn.up>0.55 && Math.abs(tn.x-turtle.x)<128 && turtle.y<430)
+      hurt(16,'A kraken arm slams the shell! Time the rise, or dive under it.');
+  }
+  if (G.gateOpen && turtle.x>GATE_X-60 && turtle.y<260)
+    endGame(true,'The village sails into the sunrise, every lamp still lit.');
+  else if (!G.gateOpen && turtle.x>GATE_X-420 && turtle.y<260 && G.toastT<=0)
+    toast('The gate is shut: '+G.rescued+'/'+NEED_RESCUE+' rescued · '+G.pearls+'/'+NEED_PEARLS+' pearls');
+
+  cam.x = clamp(lerp(cam.x, turtle.x-560+turtle.vx*0.55, 1-Math.pow(0.02,dt)), 0, WORLD_W-VW);
+  cam.y = clamp(lerp(cam.y, turtle.y-438, 1-Math.pow(0.02,dt)), -520, SEABED-VH+170);
+}
+/* ---------- rendering helpers ---------- */
+function waveY(x){ return Math.sin(x*0.011+G.t*1.6)*5 + Math.sin(x*0.0043-G.t*0.9)*7; }
+function dawnT(){ return G.mode==='title' ? 0.12 : clamp(1-G.nightLeft/NIGHT_SECONDS,0,1); }
+function stormT(){ return clamp((turtle.x-10400)/900,0,1) * clamp((14600-turtle.x)/900,0,1); }
+
+function drawSky(){
+  const d=dawnT(), st=stormT();
+  const g=ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'#060b26'); g.addColorStop(0.42,'#0d1d47');
+  g.addColorStop(0.72, d>0.55?'#3a2c5e':'#14365e');
+  g.addColorStop(1, d>0.7?'#b45a4a':'#1b4a6b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,VW,VH);
+  /* stars fade as dawn comes */
+  for (const s of stars){
+    const x=((s.x*2400 - cam.x*0.06)%VW+VW)%VW, y=s.y*VH - cam.y*0.05;
+    if (y<0||y>VH) continue;
+    ctx.globalAlpha=(0.35+0.65*Math.abs(Math.sin(G.t*0.9+s.tw)))*(1-d*0.75)*(1-st*0.7);
+    ctx.fillStyle='#dceaff'; ctx.beginPath(); ctx.arc(x,y,s.r,0,6.283); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  drawAurora(st,d);
+  drawMoon(d);
+  drawRidge(ridgeFar,0.16,'#12264d',150);
+  drawRidge(ridgeNear,0.30,'#0b1c3a',96);
+  if (st>0.03){ ctx.fillStyle='rgba(10,16,34,'+(0.42*st)+')'; ctx.fillRect(0,0,VW,VH); }
+  if (G.lightning>0){ ctx.fillStyle='rgba(210,228,255,'+(0.34*G.lightning)+')'; ctx.fillRect(0,0,VW,VH); }
+}
+function drawAurora(st,d){
+  ctx.save(); ctx.globalCompositeOperation='lighter';
+  const bands=[['rgba(64,255,190,',0.32,58,0.9],['rgba(84,190,255,',0.24,112,0.62],['rgba(190,120,255,',0.16,172,0.4]];
+  for (let b=0;b<bands.length;b++){
+    const [col,al,base,sp]=bands[b];
+    ctx.beginPath();
+    for (let x=0;x<=VW;x+=16){
+      const y=base - cam.y*0.08 + Math.sin(x*0.004+G.t*sp+b*1.7)*34 + Math.sin(x*0.011-G.t*sp*1.4)*13;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    }
+    for (let x=VW;x>=0;x-=16){
+      const y=base+96 - cam.y*0.08 + Math.sin(x*0.004+G.t*sp+b*1.7)*34 + Math.sin(x*0.011-G.t*sp*1.4)*13 + 26;
+      ctx.lineTo(x,y);
+    }
+    ctx.closePath();
+    const g=ctx.createLinearGradient(0,base-70,0,base+150);
+    g.addColorStop(0,col+'0)'); g.addColorStop(0.45,col+(al*(1-st*0.75)*(1-d*0.45))+')');
+    g.addColorStop(1,col+'0)');
+    ctx.fillStyle=g; ctx.fill();
+  }
+  ctx.restore();
+}
+function drawMoon(d){
+  const mx=VW-238-cam.x*0.012, my=118-cam.y*0.05, r=64;
+  const glow=ctx.createRadialGradient(mx,my,r*0.4,mx,my,r*3.4);
+  glow.addColorStop(0,'rgba(255,244,205,0.34)'); glow.addColorStop(1,'rgba(255,244,205,0)');
+  ctx.fillStyle=glow; ctx.fillRect(mx-r*3.4,my-r*3.4,r*6.8,r*6.8);
+  const g=ctx.createRadialGradient(mx-18,my-20,8,mx,my,r);
+  g.addColorStop(0,'#fffbe9'); g.addColorStop(0.75,'#f3e5bd'); g.addColorStop(1,'#ddc491');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(mx,my,r,0,6.283); ctx.fill();
+  ctx.fillStyle='rgba(190,165,110,0.35)';
+  [[-22,-8,11],[14,18,8],[26,-24,6],[-4,30,5]].forEach(([dx,dy,cr])=>{
+    ctx.beginPath(); ctx.arc(mx+dx,my+dy,cr,0,6.283); ctx.fill();
+  });
+  if (d>0.6){ /* dawn eats the moon */
+    ctx.fillStyle='rgba(255,170,120,'+((d-0.6)*0.5)+')';
+    ctx.beginPath(); ctx.arc(mx,my,r,0,6.283); ctx.fill();
+  }
+}
+function drawRidge(ridge,par,color,lift){
+  const baseY = -cam.y + 26;                 // horizon sits on the water line
+  ctx.fillStyle=color; ctx.beginPath(); ctx.moveTo(-4,VH);
+  for (const p of ridge){
+    const x=((p.x*3600 - cam.x*par)%(VW+400)+(VW+400))%(VW+400)-200;
+    ctx.lineTo(x, baseY - p.h*(0.6+lift/220));
+  }
+  ctx.lineTo(VW+4,VH); ctx.closePath(); ctx.fill();
+}
+function pine(x,y,s,lit){
+  ctx.fillStyle='#0d2b26';
+  ctx.fillRect(x-2*s,y-16*s,4*s,16*s);
+  for (let i=0;i<3;i++){
+    const w=(30-i*7)*s, yy=y-(14+i*20)*s;
+    ctx.beginPath(); ctx.moveTo(x-w/2,yy); ctx.lineTo(x+w/2,yy); ctx.lineTo(x,yy-30*s);
+    ctx.closePath(); ctx.fill();
+  }
+  if (lit){ ctx.fillStyle='#ffd166'; ctx.beginPath(); ctx.arc(x,y-66*s,2.6*s,0,6.283); ctx.fill(); }
+}
+function drawIslands(){
+  for (const isl of ISLANDS){
+    const x=isl.x-cam.x; if (x<-isl.w-160||x>VW+isl.w+160) continue;
+    const y=-cam.y;
+    const g=ctx.createLinearGradient(0,y-isl.h,0,y+70);
+    g.addColorStop(0,'#1d4a44'); g.addColorStop(0.55,'#123331'); g.addColorStop(1,'#0a2233');
+    ctx.fillStyle=g; ctx.beginPath();
+    ctx.moveTo(x-isl.w,y+26);
+    ctx.quadraticCurveTo(x-isl.w*0.55,y-isl.h*0.82,x-isl.w*0.16,y-isl.h);
+    ctx.quadraticCurveTo(x+isl.w*0.3,y-isl.h*0.96,x+isl.w*0.62,y-isl.h*0.55);
+    ctx.quadraticCurveTo(x+isl.w*0.9,y-isl.h*0.2,x+isl.w,y+26);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(240,220,170,0.5)';
+    ctx.beginPath(); ctx.ellipse(x,y+16,isl.w*0.92,13,0,0,Math.PI); ctx.fill();
+    for (let i=0;i<isl.pine;i++){
+      const px=x-isl.w*0.55+i*(isl.w*1.05/Math.max(1,isl.pine-1||1))+((i*37)%23-11);
+      const py=y-isl.h*(0.86-Math.abs(px-x)/isl.w*0.5);
+      pine(px,py,0.85+((i*29)%40)/90,i%3===0);
+    }
+    /* shore lantern post */
+    const lx=x+isl.w*0.52, ly=y-isl.h*0.34;
+    ctx.strokeStyle='#2a1d12'; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(lx,ly); ctx.lineTo(lx,ly-44); ctx.lineTo(lx+16,ly-44); ctx.stroke();
+    const fl=0.82+0.18*Math.sin(G.t*7+isl.x);
+    const lg=ctx.createRadialGradient(lx+16,ly-36,2,lx+16,ly-36,54);
+    lg.addColorStop(0,'rgba(255,205,110,'+(0.75*fl)+')'); lg.addColorStop(1,'rgba(255,205,110,0)');
+    ctx.fillStyle=lg; ctx.fillRect(lx-40,ly-92,112,112);
+    ctx.fillStyle='#ffe3a1'; ctx.beginPath(); ctx.arc(lx+16,ly-36,5.5,0,6.283); ctx.fill();
+  }
+  for (const c of castaways){
+    if (c.rescued) continue;
+    const x=c.x-cam.x, y=c.y-cam.y; if (x<-80||x>VW+80) continue;
+    const wave=Math.sin(G.t*5+c.ph)*0.7;
+    ctx.strokeStyle='#f2d5b8'; ctx.lineWidth=4; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(x,y-16); ctx.lineTo(x+15,y-40+wave*7); ctx.stroke();  // waving arm
+    ctx.beginPath(); ctx.moveTo(x,y-16); ctx.lineTo(x-11,y-2); ctx.stroke();
+    ctx.fillStyle='#c94f4f'; ctx.fillRect(x-7,y-24,14,24);                            // red coat
+    ctx.fillStyle='#f2d5b8'; ctx.beginPath(); ctx.arc(x,y-32,7.5,0,6.283); ctx.fill();
+    ctx.fillStyle='#5b3a22'; ctx.fillRect(x-8,y-41,16,5);                             // hat brim
+    const bob=Math.sin(G.t*2.4+c.ph)*3;                                              // help! bubble
+    ctx.fillStyle='rgba(255,248,230,0.94)';
+    ctx.beginPath(); ctx.ellipse(x+30,y-62+bob,24,15,0,0,6.283); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x+14,y-52+bob); ctx.lineTo(x+6,y-38); ctx.lineTo(x+26,y-50+bob); ctx.fill();
+    ctx.fillStyle='#8a4b1d'; ctx.font='bold 14px Georgia,serif'; ctx.textAlign='center';
+    ctx.fillText('help!',x+30,y-57+bob);
+  }
+}
+function drawWater(){
+  const surfY=-cam.y;
+  const g=ctx.createLinearGradient(0,surfY,0,VH);
+  g.addColorStop(0,'rgba(23,92,120,0.88)'); g.addColorStop(0.35,'rgba(13,58,96,0.93)');
+  g.addColorStop(1,'rgba(4,20,48,0.98)');
+  ctx.beginPath(); ctx.moveTo(0,VH);
+  for (let x=0;x<=VW;x+=14) ctx.lineTo(x,surfY+waveY(x+cam.x));
+  ctx.lineTo(VW,VH); ctx.closePath(); ctx.fillStyle=g; ctx.fill();
+  /* moon glitter path (only in the band just under the surface) */
+  const mx=VW-238-cam.x*0.012;
+  for (let i=0;i<70 && surfY>-70;i++){
+    const yy=surfY+8+((i*47)%320);
+    if (yy>VH) continue;
+    const spread=26+(yy-surfY)*0.16;
+    const xx=mx+Math.sin(i*12.9898)*spread+Math.sin(G.t*2+i)*7;
+    ctx.globalAlpha=0.10+0.30*Math.abs(Math.sin(G.t*1.7+i*2.3));
+    ctx.fillStyle='#ffeec2';
+    ctx.fillRect(xx,yy,10+((i*31)%22),2.2);
+  }
+  ctx.globalAlpha=1;
+  /* surface sparkle line */
+  ctx.strokeStyle='rgba(190,240,255,0.55)'; ctx.lineWidth=2; ctx.beginPath();
+  for (let x=0;x<=VW;x+=14){ const y=surfY+waveY(x+cam.x); x===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }
+  ctx.stroke();
+}
+function drawUnderwater(){
+  /* god rays */
+  ctx.save(); ctx.globalCompositeOperation='lighter';
+  for (let i=0;i<7;i++){
+    const bx=((i*331 - cam.x*0.55)%(VW+500)+(VW+500))%(VW+500)-250;
+    const sway=Math.sin(G.t*0.35+i*1.9)*36;
+    const g=ctx.createLinearGradient(0,-cam.y,0,VH);
+    g.addColorStop(0,'rgba(150,225,255,0.09)'); g.addColorStop(1,'rgba(150,225,255,0)');
+    ctx.fillStyle=g; ctx.beginPath();
+    ctx.moveTo(bx,-cam.y); ctx.lineTo(bx+54,-cam.y);
+    ctx.lineTo(bx+150+sway,VH); ctx.lineTo(bx+40+sway,VH);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  /* kelp forest */
+  for (const k of kelp){
+    const x=k.x-cam.x; if (x<-70||x>VW+70) continue;
+    const base=SEABED-cam.y, top=base-k.h;
+    ctx.strokeStyle='rgba(26,120,84,0.85)'; ctx.lineWidth=k.w; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(x,base);
+    for (let s=1;s<=5;s++){
+      const yy=base-(k.h*s/5), xx=x+Math.sin(G.t*0.8+k.ph+s*0.9)*(10+s*7);
+      ctx.lineTo(xx,yy);
+    }
+    ctx.stroke();
+    ctx.fillStyle='rgba(64,190,120,0.5)';
+    for (let s=1;s<=4;s++){
+      const yy=base-(k.h*s/5), xx=x+Math.sin(G.t*0.8+k.ph+s*0.9)*(10+s*7);
+      ctx.beginPath(); ctx.ellipse(xx+14,yy,17,6,0.6+Math.sin(G.t+k.ph)*0.2,0,6.283); ctx.fill();
+    }
+  }
+  /* sunken city ruins */
+  for (const r of ruins){
+    const x=r.x-cam.x; if (x<-180||x>VW+180) continue;
+    const base=SEABED-cam.y, top=base-r.h;
+    ctx.fillStyle='rgba(26,62,94,0.94)';
+    if (r.arch){
+      ctx.fillRect(x-r.w,top,r.w*0.55,r.h); ctx.fillRect(x+r.w*0.45,top,r.w*0.55,r.h);
+      ctx.beginPath(); ctx.arc(x,top+r.w*0.4,r.w*0.95,Math.PI,0); ctx.lineTo(x+r.w,top+r.w*0.4);
+      ctx.lineTo(x-r.w,top+r.w*0.4); ctx.closePath(); ctx.fill();
+      ctx.fillStyle='rgba(10,28,48,0.95)';
+      ctx.beginPath(); ctx.arc(x,top+r.w*0.4,r.w*0.55,Math.PI,0); ctx.closePath(); ctx.fill();
+    } else {
+      ctx.fillRect(x-r.w/2,top,r.w,r.h);
+      ctx.fillRect(x-r.w*0.72,top-16,r.w*1.44,18);
+      if (r.broken){ ctx.beginPath(); ctx.moveTo(x-r.w/2,top); ctx.lineTo(x+r.w/2,top-34);
+        ctx.lineTo(x+r.w/2,top); ctx.closePath(); ctx.fill(); }
+      ctx.fillStyle='rgba(120,200,220,0.20)';
+      for (let wy=top+44;wy<base-30;wy+=64) ctx.fillRect(x-9,wy,18,26);
+    }
+  }
+  /* seabed + coral */
+  const sb=SEABED-cam.y;
+  if (sb<VH+80){
+    const g=ctx.createLinearGradient(0,sb-40,0,VH);
+    g.addColorStop(0,'#123a4e'); g.addColorStop(1,'#06182e');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.moveTo(0,VH);
+    for (let x=0;x<=VW;x+=26) ctx.lineTo(x,sb+Math.sin((x+cam.x)*0.006)*22);
+    ctx.lineTo(VW,VH); ctx.closePath(); ctx.fill();
+    for (const c of coral){
+      const x=c.x-cam.x; if (x<-20||x>VW+20) continue;
+      ctx.globalAlpha=0.5+0.5*Math.sin(G.t*2+c.ph);
+      ctx.fillStyle=c.c; ctx.beginPath(); ctx.arc(x,c.y-cam.y,c.r,0,6.283); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+  }
+  /* plankton motes */
+  ctx.fillStyle='rgba(180,240,255,0.5)';
+  for (const p of plankton){
+    const x=p.x-cam.x, y=p.y-cam.y+Math.sin(G.t*0.7+p.ph)*9;
+    if (x<-10||x>VW+10||y<-10||y>VH+10) continue;
+    ctx.globalAlpha=0.16+0.3*Math.abs(Math.sin(G.t+p.ph));
+    ctx.beginPath(); ctx.arc(x,y,p.r,0,6.283); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+}
+function drawPearlsAndJellies(){
+  for (const p of pearls){
+    if (p.got) continue;
+    const x=p.x-cam.x, y=p.y-cam.y+Math.sin(G.t*1.6+p.ph)*8;
+    if (x<-90||x>VW+90||y<-90||y>VH+90) continue;
+    const pulse=0.75+0.25*Math.sin(G.t*3+p.ph);
+    const g=ctx.createRadialGradient(x,y,2,x,y,58*pulse);
+    g.addColorStop(0,'rgba(190,248,255,0.85)'); g.addColorStop(0.35,'rgba(120,220,255,0.30)');
+    g.addColorStop(1,'rgba(120,220,255,0)');
+    ctx.fillStyle=g; ctx.fillRect(x-60,y-60,120,120);
+    /* clam shell */
+    ctx.fillStyle='#7a5c8f';
+    ctx.beginPath(); ctx.ellipse(x,y+13,27,12,0,0,Math.PI); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(x-4,y+8,25,11,-0.5,Math.PI,0); ctx.fill();
+    const pg=ctx.createRadialGradient(x-4,y-5,1,x,y,13);
+    pg.addColorStop(0,'#ffffff'); pg.addColorStop(0.6,'#c9f2ff'); pg.addColorStop(1,'#7fc7e8');
+    ctx.fillStyle=pg; ctx.beginPath(); ctx.arc(x,y,12.5,0,6.283); ctx.fill();
+    ctx.strokeStyle='rgba(190,248,255,0.8)'; ctx.lineWidth=1.6;
+    for (let i=0;i<4;i++){
+      const a=G.t*1.4+p.ph+i*Math.PI/2;
+      ctx.beginPath();
+      ctx.moveTo(x+Math.cos(a)*20,y+Math.sin(a)*20);
+      ctx.lineTo(x+Math.cos(a)*29,y+Math.sin(a)*29); ctx.stroke();
+    }
+  }
+  for (const j of jellies){
+    const x=j.x-cam.x, y=j.y-cam.y;
+    if (x<-110||x>VW+110||y<-130||y>VH+130) continue;
+    const sq=1+Math.sin(G.t*2.6+j.ph)*0.13;
+    const col=j.hue? '255,150,200':'150,210,255';
+    const g=ctx.createRadialGradient(x,y-j.r*0.4,2,x,y,j.r*2.5);
+    g.addColorStop(0,'rgba('+col+',0.55)'); g.addColorStop(1,'rgba('+col+',0)');
+    ctx.fillStyle=g; ctx.fillRect(x-j.r*2.5,y-j.r*2.5,j.r*5,j.r*5);
+    ctx.fillStyle='rgba('+col+',0.72)';
+    ctx.beginPath(); ctx.ellipse(x,y,j.r*sq,j.r*0.86/sq,0,Math.PI,0); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.75)';
+    ctx.beginPath(); ctx.ellipse(x,y-j.r*0.34,j.r*0.4,j.r*0.3,0,0,6.283); ctx.fill();
+    ctx.strokeStyle='rgba('+col+',0.65)'; ctx.lineWidth=2.4; ctx.lineCap='round';
+    for (let i=-2;i<=2;i++){
+      ctx.beginPath(); ctx.moveTo(x+i*j.r*0.34,y+2);
+      ctx.quadraticCurveTo(x+i*j.r*0.34+Math.sin(G.t*3+j.ph+i)*9,y+j.r*1.15,
+                           x+i*j.r*0.3+Math.sin(G.t*3.4+j.ph+i*1.3)*13,y+j.r*2.05);
+      ctx.stroke();
+    }
+    if (j.stun>0){
+      ctx.fillStyle='#fff3b0'; ctx.font='bold 17px Georgia,serif'; ctx.textAlign='center';
+      ctx.fillText('✦ ✦',x,y-j.r-14);
+    }
+  }
+}
+function drawTentacles(){
+  for (const tn of tentacles){
+    const x=tn.x-cam.x; if (x<-220||x>VW+220) continue;
+    const surfY=-cam.y;
+    if (tn.warn>0 && tn.up<0.1){ /* bubbling warning */
+      ctx.fillStyle='rgba(220,250,255,0.8)';
+      for (let i=0;i<8;i++){
+        const bx=x+Math.sin(i*7.3+G.t*9)*44, by=surfY-4-((G.t*60+i*23)%38);
+        ctx.globalAlpha=0.25+0.5*tn.warn;
+        ctx.beginPath(); ctx.arc(bx,by,3+((i*13)%5),0,6.283); ctx.fill();
+      }
+      ctx.globalAlpha=1;
+    }
+    if (tn.up<=0.02) continue;
+    const h=430*tn.up, sway=Math.sin(G.t*1.3+tn.ph)*46*tn.up;
+    ctx.lineCap='round';
+    for (let pass=0;pass<2;pass++){
+      ctx.strokeStyle=pass? '#5e3a6e':'#452a55';
+      ctx.lineWidth=pass? 30:44;
+      ctx.beginPath(); ctx.moveTo(x,surfY+130);
+      ctx.bezierCurveTo(x-30,surfY+40, x+sway-70,surfY-h*0.55, x+sway,surfY-h);
+      ctx.stroke();
+    }
+    /* suckers */
+    ctx.fillStyle='rgba(244,190,220,0.85)';
+    for (let s=0.16;s<0.95;s+=0.13){
+      const px=lerp(x,x+sway,s)+Math.sin(s*5+G.t*2)*16*(1-s);
+      const py=lerp(surfY+90,surfY-h,s);
+      ctx.beginPath(); ctx.arc(px-13,py,6.5*(1-s*0.5),0,6.283); ctx.fill();
+    }
+    /* foam ring at base */
+    ctx.strokeStyle='rgba(225,250,255,0.75)'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.ellipse(x,surfY+6,64+Math.sin(G.t*4+tn.ph)*9,13,0,0,6.283); ctx.stroke();
+  }
+}
+function drawGate(){
+  const x=GATE_X-cam.x; if (x<-620||x>VW+620) return;
+  const surfY=-cam.y, open=G.gateOpen, d=dawnT();
+  /* dawn glow behind the gate */
+  const g=ctx.createRadialGradient(x,surfY-190,30,x,surfY-190,560);
+  g.addColorStop(0,'rgba(255,'+(open?196:150)+',110,'+(open?0.55:0.20+d*0.18)+')');
+  g.addColorStop(1,'rgba(255,170,110,0)');
+  ctx.fillStyle=g; ctx.fillRect(x-560,surfY-760,1120,1120);
+  /* pillars */
+  for (const s of [-1,1]){
+    const px=x+s*215;
+    const pg=ctx.createLinearGradient(px-52,0,px+52,0);
+    pg.addColorStop(0,'#1a2c4a'); pg.addColorStop(0.5,'#33507c'); pg.addColorStop(1,'#14233e');
+    ctx.fillStyle=pg;
+    ctx.beginPath();
+    ctx.moveTo(px-54,surfY+150); ctx.lineTo(px-40,surfY-392); ctx.lineTo(px+40,surfY-392);
+    ctx.lineTo(px+54,surfY+150); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#0f1e38'; ctx.fillRect(px-58,surfY-428,116,38);
+    ctx.fillStyle=open?'#ffd166':'#8fb6d9';
+    ctx.beginPath(); ctx.arc(px,surfY-452,13,0,6.283); ctx.fill();
+    const lg=ctx.createRadialGradient(px,surfY-452,2,px,surfY-452,86);
+    lg.addColorStop(0,open?'rgba(255,209,102,0.8)':'rgba(143,182,217,0.45)');
+    lg.addColorStop(1,'rgba(255,209,102,0)');
+    ctx.fillStyle=lg; ctx.fillRect(px-86,surfY-538,172,172);
+    /* carved runes */
+    ctx.fillStyle=open?'rgba(255,225,150,0.95)':'rgba(160,200,235,0.6)';
+    ctx.font='19px Georgia,serif'; ctx.textAlign='center';
+    ['ᚱ','ᚨ','ᚦ','ᛟ','ᛋ'].forEach((r,i)=>ctx.fillText(r,px,surfY-320+i*72));
+  }
+  /* lintel + portal ring */
+  ctx.fillStyle='#22395e'; ctx.fillRect(x-272,surfY-430,544,34);
+  const cy=surfY-196, R=168;
+  ctx.save(); ctx.translate(x,cy);
+  if (open){
+    const pg=ctx.createRadialGradient(0,0,10,0,0,R);
+    pg.addColorStop(0,'rgba(255,240,200,0.92)'); pg.addColorStop(0.55,'rgba(255,190,110,0.55)');
+    pg.addColorStop(1,'rgba(255,160,90,0.05)');
+    ctx.fillStyle=pg; ctx.beginPath(); ctx.arc(0,0,R,0,6.283); ctx.fill();
+  }
+  ctx.strokeStyle=open?'#ffd98a':'rgba(150,195,235,0.75)';
+  ctx.lineWidth=open?7:4;
+  ctx.beginPath(); ctx.arc(0,0,R,0,6.283); ctx.stroke();
+  ctx.lineWidth=2.4;
+  for (let i=0;i<24;i++){
+    const a=G.t*(open?0.35:0.08)+i*Math.PI/12;
+    const r1=R-16, r2=R-4;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a)*r1,Math.sin(a)*r1);
+    ctx.lineTo(Math.cos(a)*r2,Math.sin(a)*r2); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawRain(){
+  const st=stormT(); if (st<0.05) return;
+  ctx.strokeStyle='rgba(190,225,255,'+(0.4*st)+')'; ctx.lineWidth=1.6; ctx.lineCap='round';
+  ctx.beginPath();
+  for (let i=0;i<150;i++){
+    const x=((i*173+G.t*620)%(VW+160))-80, y=((i*269+G.t*980)%(VH+60))-30;
+    ctx.moveTo(x,y); ctx.lineTo(x-9,y+26);
+  }
+  ctx.stroke();
+}
+function drawFireflies(){
+  for (const f of fireflies){
+    const x=f.x-cam.x+Math.sin(G.t*0.6+f.ph)*22, y=f.y-cam.y+Math.cos(G.t*0.8+f.ph)*12;
+    if (x<-20||x>VW+20||y<-20||y>VH+20) continue;
+    ctx.globalAlpha=0.25+0.65*Math.abs(Math.sin(G.t*1.8+f.ph));
+    ctx.fillStyle='#ffe9a8'; ctx.beginPath(); ctx.arc(x,y,2.3,0,6.283); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+}
+/* ---------- the turtle and her village (the star of the show) ---------- */
+function house(x,y,w,h,roof,seedN){
+  ctx.fillStyle='#3d2c20'; ctx.fillRect(x-w/2,y-h,w,h);
+  ctx.fillStyle='#54382a'; ctx.fillRect(x-w/2,y-h,w,5);
+  ctx.fillStyle=roof; ctx.beginPath();
+  ctx.moveTo(x-w/2-7,y-h); ctx.lineTo(x+w/2+7,y-h); ctx.lineTo(x,y-h-w*0.52);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#2c1e14'; ctx.fillRect(x+w*0.22,y-h-w*0.42,7,16);   // chimney
+  const fl=0.8+0.2*Math.sin(G.t*6+seedN*3.1);
+  ctx.fillStyle='rgba(255,205,110,'+fl+')';
+  ctx.fillRect(x-w*0.32,y-h*0.72,w*0.24,h*0.34);
+  ctx.fillRect(x+w*0.10,y-h*0.72,w*0.24,h*0.34);
+  ctx.strokeStyle='#2c1e14'; ctx.lineWidth=2;
+  ctx.strokeRect(x-w*0.32,y-h*0.72,w*0.24,h*0.34);
+  ctx.strokeRect(x+w*0.10,y-h*0.72,w*0.24,h*0.34);
+  ctx.fillStyle='#241811'; ctx.fillRect(x-6,y-20,12,20);              // door
+  const lg=ctx.createRadialGradient(x,y-h*0.5,4,x,y-h*0.5,w*1.15);
+  lg.addColorStop(0,'rgba(255,190,100,0.30)'); lg.addColorStop(1,'rgba(255,190,100,0)');
+  ctx.fillStyle=lg; ctx.fillRect(x-w*1.15,y-h-w*0.7,w*2.3,w*2.3);
+}
+function drawTurtle(){
+  const sx=turtle.x-cam.x, sy=turtle.y-cam.y;
+  const bob = turtle.y<70 ? Math.sin(G.t*1.25)*4.5 : Math.sin(G.t*0.9)*3;
+  const tilt = clamp(turtle.vy*0.00045,-0.10,0.13) + Math.sin(G.t*1.25)*0.012;
+  ctx.save(); ctx.translate(sx,sy+bob); ctx.rotate(tilt*turtle.dir); ctx.scale(turtle.dir,1);
+
+  /* flippers (behind shell) */
+  const flap=Math.sin(turtle.swim)*0.55;
+  ctx.fillStyle='#1e5c50';
+  for (const [fx,fy,ph] of [[128,52,0],[-138,56,2.4]]){
+    ctx.save(); ctx.translate(fx,fy); ctx.rotate(0.5+Math.sin(turtle.swim+ph)*0.5);
+    ctx.beginPath(); ctx.ellipse(38,16,58,20,0.5,0,6.283); ctx.fill(); ctx.restore();
+  }
+  /* tail */
+  ctx.beginPath(); ctx.moveTo(-206,26); ctx.quadraticCurveTo(-262,44,-252,74);
+  ctx.quadraticCurveTo(-224,66,-198,52); ctx.closePath(); ctx.fill();
+
+  /* shell dome */
+  const sg=ctx.createLinearGradient(0,-128,0,86);
+  sg.addColorStop(0,'#2e7d64'); sg.addColorStop(0.45,'#1f5f52'); sg.addColorStop(1,'#123c3c');
+  ctx.fillStyle=sg; ctx.beginPath();
+  ctx.ellipse(0,8,222,128,0,Math.PI,0);
+  ctx.quadraticCurveTo(222,66,150,82); ctx.lineTo(-150,82);
+  ctx.quadraticCurveTo(-222,66,-222,8); ctx.closePath(); ctx.fill();
+  /* shell plates */
+  ctx.strokeStyle='rgba(10,40,36,0.55)'; ctx.lineWidth=3;
+  for (let i=-3;i<=3;i++){
+    ctx.beginPath();
+    ctx.ellipse(i*56,14,44,104-Math.abs(i)*13,0,Math.PI*1.08,Math.PI*1.92);
+    ctx.stroke();
+  }
+  ctx.beginPath(); ctx.ellipse(0,10,222,128,0,Math.PI*1.04,Math.PI*1.96); ctx.stroke();
+  /* moss + rim light */
+  ctx.strokeStyle='rgba(150,255,205,0.5)'; ctx.lineWidth=3.4;
+  ctx.beginPath(); ctx.ellipse(0,8,222,128,0,Math.PI*1.12,Math.PI*1.62); ctx.stroke();
+  ctx.fillStyle='rgba(90,190,130,0.5)';
+  [[-170,-52,26],[-96,-104,20],[60,-116,24],[158,-66,22],[196,-18,16]].forEach(([mx,my,mr])=>{
+    ctx.beginPath(); ctx.ellipse(mx,my,mr,mr*0.42,-0.2,0,6.283); ctx.fill();
+  });
+  /* belly shadow in the water */
+  ctx.fillStyle='rgba(8,34,40,0.55)';
+  ctx.beginPath(); ctx.ellipse(0,72,196,34,0,0,Math.PI); ctx.fill();
+
+  /* head + neck */
+  ctx.fillStyle='#2a7260';
+  ctx.beginPath();
+  ctx.moveTo(178,-38); ctx.quadraticCurveTo(238,-66,272,-38);
+  ctx.quadraticCurveTo(300,-16,288,8); ctx.quadraticCurveTo(262,30,214,26);
+  ctx.quadraticCurveTo(182,20,178,-38); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(170,255,220,0.35)';
+  ctx.beginPath(); ctx.ellipse(252,-34,34,13,-0.35,0,6.283); ctx.fill();
+  /* wise eye */
+  ctx.fillStyle='#fff8e6'; ctx.beginPath(); ctx.arc(258,-26,10.5,0,6.283); ctx.fill();
+  ctx.fillStyle='#17352c'; ctx.beginPath(); ctx.arc(261,-26,5.6,0,6.283); ctx.fill();
+  ctx.fillStyle='#ffffff'; ctx.beginPath(); ctx.arc(263,-29,2,0,6.283); ctx.fill();
+  if (turtle.blink){ ctx.fillStyle='#2a7260'; ctx.fillRect(246,-38,25,15); }
+  ctx.strokeStyle='rgba(16,52,44,0.8)'; ctx.lineWidth=3; ctx.lineCap='round';
+  ctx.beginPath(); ctx.arc(272,4,13,0.25,1.5); ctx.stroke();          // gentle smile
+  ctx.fillStyle='rgba(255,170,150,0.4)';
+  ctx.beginPath(); ctx.arc(240,-6,8,0,6.283); ctx.fill();             // cheek
+  /* head lantern on a pole */
+  ctx.strokeStyle='#3a2a1a'; ctx.lineWidth=4;
+  ctx.beginPath(); ctx.moveTo(226,-52); ctx.quadraticCurveTo(262,-104,300,-96); ctx.stroke();
+  const sway=Math.sin(G.t*1.7)*5;
+  ctx.beginPath(); ctx.moveTo(300,-96); ctx.lineTo(300+sway,-72); ctx.stroke();
+  const lg=ctx.createRadialGradient(300+sway,-60,2,300+sway,-60,64);
+  lg.addColorStop(0,'rgba(255,214,120,0.9)'); lg.addColorStop(1,'rgba(255,214,120,0)');
+  ctx.fillStyle=lg; ctx.fillRect(300+sway-64,-124,128,128);
+  ctx.fillStyle='#8a4b1d'; ctx.fillRect(291+sway,-74,18,5);
+  ctx.fillStyle='#ffe3a1'; ctx.beginPath(); ctx.arc(300+sway,-60,9,0,6.283); ctx.fill();
+  ctx.strokeStyle='#8a4b1d'; ctx.lineWidth=2.4;
+  ctx.strokeRect(291+sway,-70,18,20);
+
+  /* ---- village on the shell ---- */
+  const domeY = x => 8 - 128*Math.sqrt(Math.max(0,1-(x/222)*(x/222)));
+  /* lighthouse at the stern */
+  const lx=-168, ly=domeY(lx)+6;
+  ctx.fillStyle='#e8ddc8';
+  ctx.beginPath(); ctx.moveTo(lx-17,ly); ctx.lineTo(lx-11,ly-104); ctx.lineTo(lx+11,ly-104);
+  ctx.lineTo(lx+17,ly); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#c94f4f';
+  ctx.beginPath(); ctx.moveTo(lx-14.6,ly-30); ctx.lineTo(lx+14.6,ly-30);
+  ctx.lineTo(lx+13,ly-56); ctx.lineTo(lx-13,ly-56); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(lx-12.2,ly-78); ctx.lineTo(lx+12.2,ly-78);
+  ctx.lineTo(lx+11,ly-104); ctx.lineTo(lx-11,ly-104); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#2c1e14'; ctx.fillRect(lx-13,ly-118,26,15);
+  ctx.fillStyle='#ffe9a8'; ctx.fillRect(lx-8,ly-115,16,10);
+  ctx.fillStyle='#8a3324'; ctx.beginPath();
+  ctx.moveTo(lx-16,ly-118); ctx.lineTo(lx+16,ly-118); ctx.lineTo(lx,ly-140); ctx.closePath(); ctx.fill();
+  /* rotating beam */
+  const ba=G.t*0.55, bl=430;
+  ctx.save(); ctx.globalCompositeOperation='lighter';
+  const bg=ctx.createLinearGradient(lx,ly-110,lx+Math.cos(ba)*bl,ly-110+Math.sin(ba)*bl*0.4);
+  bg.addColorStop(0,'rgba(255,236,170,0.34)'); bg.addColorStop(1,'rgba(255,236,170,0)');
+  ctx.fillStyle=bg; ctx.beginPath();
+  ctx.moveTo(lx,ly-110);
+  ctx.lineTo(lx+Math.cos(ba-0.09)*bl,ly-110+Math.sin(ba-0.09)*bl*0.4);
+  ctx.lineTo(lx+Math.cos(ba+0.09)*bl,ly-110+Math.sin(ba+0.09)*bl*0.4);
+  ctx.closePath(); ctx.fill(); ctx.restore();
+
+  pine(-196,domeY(-196)+8,0.95,true);
+  pine(196,domeY(196)+10,0.8,true);
+  pine(96,domeY(96)+4,0.62,false);
+  house(-104,domeY(-104)+8,58,44,'#8a3324',1);
+  house(-34, domeY(-34)+8, 68,52,'#27536e',2);
+  house(42,  domeY(42)+8,  56,42,'#7a4a21',3);
+  house(118, domeY(118)+8, 50,38,'#4a5d23',4);
+  house(168, domeY(168)+8, 40,32,'#6e2f4f',5);
+  /* string lights lighthouse -> houses -> head pole */
+  const anchors=[[lx,ly-128],[-104,domeY(-104)-58],[-34,domeY(-34)-66],[42,domeY(42)-56],
+                 [118,domeY(118)-50],[196,domeY(196)-52],[262,-92]];
+  for (let i=0;i<anchors.length-1;i++){
+    const [ax,ay]=anchors[i], [bx,by]=anchors[i+1];
+    ctx.strokeStyle='rgba(30,22,14,0.8)'; ctx.lineWidth=1.8;
+    ctx.beginPath(); ctx.moveTo(ax,ay);
+    ctx.quadraticCurveTo((ax+bx)/2,Math.max(ay,by)+20,bx,by); ctx.stroke();
+    for (let s=0.14;s<0.95;s+=0.16){
+      const px=lerp(ax,bx,s), py=lerp(ay,by,s)+Math.sin(s*Math.PI)*19+4;
+      const cols=['#ffd166','#ff9e7d','#7df0d4','#f49ac1'];
+      ctx.fillStyle=cols[(i+Math.round(s*10))%4];
+      ctx.globalAlpha=0.65+0.35*Math.sin(G.t*4+i*2+s*9);
+      ctx.beginPath(); ctx.arc(px,py,3.1,0,6.283); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+  }
+  /* rescued villagers wave from the shell */
+  for (let i=0;i<G.rescued;i++){
+    const vx=-140+i*46, vy=domeY(vx)+8;
+    ctx.fillStyle=['#c94f4f','#2e7d9b','#e0a458','#7a5c8f','#4a9b6e','#d97b9b'][i%6];
+    ctx.fillRect(vx-5,vy-17,10,17);
+    ctx.fillStyle='#f2d5b8'; ctx.beginPath(); ctx.arc(vx,vy-23,5.6,0,6.283); ctx.fill();
+    ctx.strokeStyle='#f2d5b8'; ctx.lineWidth=3; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(vx+4,vy-14);
+    ctx.lineTo(vx+12,vy-26+Math.sin(G.t*5+i*1.7)*4); ctx.stroke();
+  }
+  /* air dome when she dives — the village breathes inside a bubble */
+  if (turtle.y>60){
+    ctx.strokeStyle='rgba(170,235,255,'+clamp((turtle.y-60)/300,0,0.55)+')';
+    ctx.lineWidth=3;
+    ctx.beginPath(); ctx.ellipse(6,-34,268,196,0,Math.PI*1.02,Math.PI*1.98); ctx.stroke();
+    ctx.fillStyle='rgba(150,225,255,0.07)';
+    ctx.beginPath(); ctx.ellipse(6,-34,268,196,0,Math.PI,0); ctx.fill();
+  }
+  /* lantern pulse ring */
+  if (G.pulse>0){
+    ctx.strokeStyle='rgba(255,233,168,'+(G.pulse*0.8)+')'; ctx.lineWidth=5;
+    ctx.beginPath(); ctx.arc(0,-40,(1-G.pulse)*470+60,0,6.283); ctx.stroke();
+  }
+  ctx.restore();
+  /* lantern reflections on the water */
+  if (turtle.y<130){
+    const surfY=-cam.y;
+    for (let i=0;i<26;i++){
+      const rx=sx-190+((i*53)%400)+Math.sin(G.t*2.2+i*2.7)*9;
+      const ry=surfY+10+((i*37)%64);
+      ctx.globalAlpha=0.10+0.22*Math.abs(Math.sin(G.t*2.6+i*1.9));
+      ctx.fillStyle=i%3?'#ffd98a':'#a8ecff';
+      ctx.fillRect(rx,ry,14+((i*29)%26),2.4);
+    }
+    ctx.globalAlpha=1;
+  }
+}
+function drawParticles(){
+  for (const p of particles){
+    const x=p.x-cam.x, y=p.y-cam.y;
+    if (x<-30||x>VW+30||y<-30||y>VH+30) continue;
+    ctx.globalAlpha=clamp(1-p.t/p.life,0,1)*0.9;
+    ctx.fillStyle=p.color;
+    ctx.beginPath(); ctx.arc(x,y,p.size*(1+p.t*0.7),0,6.283); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+}
+/* ---------- HUD & screens ---------- */
+function panel(x,y,w,h){
+  ctx.fillStyle='rgba(7,17,38,0.62)';
+  ctx.strokeStyle='rgba(150,200,255,0.35)'; ctx.lineWidth=1.4;
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,10); ctx.fill(); ctx.stroke();
+}
+function drawHUD(){
+  ctx.textAlign='left';
+  panel(16,14,252,86);
+  ctx.font='bold 16px Georgia,serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('🌕  Moon-pearls   '+G.pearls+' / '+NEED_PEARLS,30,42);
+  ctx.fillStyle='#ffb3a0';
+  ctx.fillText('🛟  Rescued        '+G.rescued+' / '+NEED_RESCUE,30,66);
+  ctx.font='13px Georgia,serif';
+  ctx.fillStyle=G.gateOpen?'#ffd166':'#9fc6e8';
+  ctx.fillText(G.gateOpen?'✦ Dawn Gate OPEN — sail east!':'✦ Dawn Gate shut · score '+G.score,30,88);
+
+  /* minimap strip */
+  const mx=356,mw=568,my=16;
+  panel(mx-8,my-2,mw+16,44);
+  for (const z of ZONES){
+    const zx=mx+z.x0/WORLD_W*mw, zw=(z.x1-z.x0)/WORLD_W*mw;
+    ctx.fillStyle='rgba(90,150,210,0.14)'; ctx.fillRect(zx,my+6,zw-2,16);
+    ctx.fillStyle='rgba(200,228,255,0.75)'; ctx.font='9px Georgia,serif'; ctx.textAlign='center';
+    ctx.fillText(z.name.replace(' Approach','').toUpperCase(),zx+zw/2,my+17);
+  }
+  for (const p of pearls) if (!p.got){
+    ctx.fillStyle='#8ef4ff'; ctx.beginPath();
+    ctx.arc(mx+p.x/WORLD_W*mw,my+30,2.6,0,6.283); ctx.fill();
+  }
+  for (const c of castaways) if (!c.rescued){
+    ctx.fillStyle='#ff8f7d'; ctx.beginPath();
+    ctx.arc(mx+c.x/WORLD_W*mw,my+30,3.2,0,6.283); ctx.fill();
+  }
+  ctx.fillStyle=G.gateOpen?'#ffd166':'#c9a86a';
+  ctx.fillRect(mx+GATE_X/WORLD_W*mw-2,my+22,4,14);
+  const tx=mx+turtle.x/WORLD_W*mw;
+  ctx.fillStyle='#ffffff'; ctx.beginPath();
+  ctx.moveTo(tx,my+24); ctx.lineTo(tx-6,my+36); ctx.lineTo(tx+6,my+36); ctx.closePath(); ctx.fill();
+
+  /* dawn timer */
+  panel(VW-268,14,252,86);
+  ctx.textAlign='right'; ctx.font='bold 15px Georgia,serif'; ctx.fillStyle='#ffe9a8';
+  const mm=Math.floor(Math.max(0,G.nightLeft)/60), ss=Math.floor(Math.max(0,G.nightLeft)%60);
+  ctx.fillText('☀ dawn in '+mm+':'+String(ss).padStart(2,'0'),VW-30,42);
+  const bw=224, bx=VW-30-bw;
+  const tg=ctx.createLinearGradient(bx,0,bx+bw,0);
+  tg.addColorStop(0,'#274b8f'); tg.addColorStop(0.6,'#7a4a8f'); tg.addColorStop(1,'#ff9e5e');
+  ctx.fillStyle='rgba(255,255,255,0.14)'; ctx.fillRect(bx,54,bw,10);
+  ctx.fillStyle=tg; ctx.fillRect(bx,54,bw*dawnT(),10);
+  ctx.font='13px Georgia,serif'; ctx.fillStyle='#9fc6e8';
+  ctx.fillText(zoneAt(turtle.x).name,VW-30,88);
+
+  /* shell + wind bars */
+  panel(16,VH-74,252,60);
+  ctx.textAlign='left'; ctx.font='12.5px Georgia,serif'; ctx.fillStyle='#cfe8ff';
+  ctx.fillText('🐢 shell',28,VH-48);
+  ctx.fillStyle='rgba(255,255,255,0.15)'; ctx.fillRect(96,VH-58,158,9);
+  ctx.fillStyle=G.health>32?'#6fe3a5':'#ff8f7d'; ctx.fillRect(96,VH-58,158*clamp(G.health,0,100)/100,9);
+  ctx.fillStyle='#cfe8ff'; ctx.fillText('💨 wind',28,VH-26);
+  ctx.fillStyle='rgba(255,255,255,0.15)'; ctx.fillRect(96,VH-36,158,9);
+  ctx.fillStyle='#8fd8ff'; ctx.fillRect(96,VH-36,158*G.stamina/100,9);
+
+  ctx.textAlign='right'; ctx.font='12.5px Georgia,serif'; ctx.fillStyle='rgba(200,228,255,0.8)';
+  ctx.fillText('←→ swim · ↑↓ surface / dive · Shift sprint',VW-22,VH-46);
+  ctx.fillText('E rescue · Space lantern pulse'+(G.pulseCd>0?' ('+Math.ceil(G.pulseCd)+'s)':' ✓')+
+               ' · P pause · M '+(G.muted?'unmute':'mute'),VW-22,VH-26);
+
+  const c=nearCastaway();
+  if (c && G.mode==='play'){
+    ctx.textAlign='center'; ctx.font='bold 19px Georgia,serif';
+    const msg='Press E — bring '+c.name+' aboard';
+    const w=ctx.measureText(msg).width+44;
+    panel(VW/2-w/2,VH-128,w,40);
+    ctx.fillStyle='#ffe9a8'; ctx.fillText(msg,VW/2,VH-102);
+  }
+  if (G.toastT>0 && G.mode==='play'){
+    ctx.textAlign='center'; ctx.font='italic 17px Georgia,serif';
+    ctx.globalAlpha=clamp(G.toastT,0,1);
+    ctx.fillStyle='#eaf6ff';
+    ctx.shadowColor='rgba(0,0,0,0.8)'; ctx.shadowBlur=8;
+    ctx.fillText(G.toast,VW/2,96);
+    ctx.shadowBlur=0; ctx.globalAlpha=1;
+  }
+  if (G.zoneBanner>0 && G.zone && G.mode==='play'){
+    const a=clamp(Math.min(G.zoneBanner,3.4-G.zoneBanner+0.4),0,1);
+    ctx.textAlign='center'; ctx.globalAlpha=a;
+    ctx.font='bold 40px Georgia,serif'; ctx.fillStyle='#fff3d6';
+    ctx.shadowColor='rgba(0,0,0,0.75)'; ctx.shadowBlur=14;
+    ctx.fillText(G.zone.name,VW/2,168);
+    ctx.font='italic 17px Georgia,serif'; ctx.fillStyle='#bfe0ff';
+    ctx.fillText(G.zone.sub,VW/2,196);
+    ctx.shadowBlur=0; ctx.globalAlpha=1;
+  }
+  if (G.paused){
+    ctx.fillStyle='rgba(4,10,26,0.55)'; ctx.fillRect(0,0,VW,VH);
+    ctx.textAlign='center'; ctx.font='bold 44px Georgia,serif'; ctx.fillStyle='#fff3d6';
+    ctx.fillText('Paused — the turtle waits',VW/2,VH/2);
+    ctx.font='17px Georgia,serif'; ctx.fillStyle='#bfe0ff';
+    ctx.fillText('Press P to sail on',VW/2,VH/2+38);
+  }
+}
+function drawTitle(coverShot){
+  const g=ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'rgba(4,8,24,0.42)'); g.addColorStop(0.45,'rgba(4,8,24,0)');
+  g.addColorStop(1,'rgba(4,8,24,0.55)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.shadowColor='rgba(0,0,0,0.85)'; ctx.shadowBlur=18;
+  ctx.fillStyle='#ffe9a8'; ctx.font='600 21px Georgia,serif';
+  ctx.fillText('✦  A  N I G H T - S E A  V O Y A G E  ✦',VW/2,coverShot?86:74);
+  ctx.fillStyle='#fff7e0'; ctx.font='bold 92px Georgia,serif';
+  ctx.fillText('T I D E B A C K',VW/2,coverShot?168:156);
+  ctx.font='italic 27px Georgia,serif'; ctx.fillStyle='#a8ecff';
+  ctx.fillText('— village on a turtle —',VW/2,coverShot?208:196);
+  ctx.shadowBlur=10;
+  if (!coverShot){
+    ctx.font='18px Georgia,serif'; ctx.fillStyle='#eaf6ff';
+    ctx.fillText('Your village rides the shell of a colossal sea turtle. Rescue the castaways,',VW/2,VH-128);
+    ctx.fillText('gather moon-pearls from the deep, and sail through the Dawn Gate before sunrise.',VW/2,VH-102);
+    ctx.font='15px Georgia,serif'; ctx.fillStyle='#bfe0ff';
+    ctx.fillText('←→ swim · ↑↓ surface / dive · Shift sprint · E rescue · Space lantern pulse',VW/2,VH-70);
+    if (Math.sin(G.t*3)>-0.25){
+      ctx.font='bold 22px Georgia,serif'; ctx.fillStyle='#ffd166';
+      ctx.fillText('Press Enter or tap to set sail',VW/2,VH-34);
+    }
+  }
+  ctx.shadowBlur=0;
+}
+function drawEnd(){
+  ctx.fillStyle='rgba(4,10,26,0.58)'; ctx.fillRect(0,0,VW,VH);
+  const s=G.endStats; if (!s) return;
+  panel(VW/2-300,VH/2-196,600,392);
+  ctx.textAlign='center';
+  ctx.font='64px Georgia,serif';
+  ctx.fillText(s.won?'🌅':'🌑',VW/2,VH/2-108);
+  ctx.font='bold 46px Georgia,serif'; ctx.fillStyle=s.won?'#ffd166':'#bfe0ff';
+  ctx.fillText(s.won?'Dawn, delivered.':'The night wins.',VW/2,VH/2-44);
+  ctx.font='italic 18px Georgia,serif'; ctx.fillStyle='#eaf6ff';
+  ctx.fillText(s.why,VW/2,VH/2-8);
+  ctx.font='19px Georgia,serif'; ctx.fillStyle='#cfe8ff';
+  ctx.fillText('🛟 rescued '+s.rescued+' / '+NEED_RESCUE+'      🌕 pearls '+s.pearls+' / '+NEED_PEARLS,VW/2,VH/2+44);
+  ctx.fillText('🐢 shell '+Math.max(0,Math.round(G.health))+'%      ☀ night to spare '+s.nightLeft+'s',VW/2,VH/2+78);
+  ctx.font='bold 26px Georgia,serif'; ctx.fillStyle='#ffe9a8';
+  ctx.fillText('Score '+s.score,VW/2,VH/2+128);
+  if (Math.sin(G.t*3)>-0.25){
+    ctx.font='17px Georgia,serif'; ctx.fillStyle='#bfe0ff';
+    ctx.fillText('Press R to sail again',VW/2,VH/2+166);
+  }
+}
+
+/* ---------- frame ---------- */
+let SHOT=null;
+function render(){
+  ctx.save();
+  if (G.shake>0) ctx.translate(rr(-G.shake,G.shake),rr(-G.shake,G.shake));
+  drawSky();
+  drawGate();
+  drawIslands();
+  drawWater();
+  drawUnderwater();
+  drawPearlsAndJellies();
+  drawTentacles();
+  drawTurtle();
+  drawParticles();
+  /* submerge tint below the surface line */
+  const surfY=-cam.y;
+  if (surfY<VH){ ctx.fillStyle='rgba(8,42,84,0.16)'; ctx.fillRect(0,Math.max(0,surfY),VW,VH-Math.max(0,surfY)); }
+  drawRain();
+  drawFireflies();
+  ctx.restore();
+  /* vignette */
+  const vg=ctx.createRadialGradient(VW/2,VH/2,VH*0.42,VW/2,VH/2,VH*0.95);
+  vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(2,6,18,0.42)');
+  ctx.fillStyle=vg; ctx.fillRect(0,0,VW,VH);
+  if (SHOT==='cover') drawTitle(true);
+  else if (G.mode==='title') drawTitle(false);
+  else if (G.mode==='play' && !SHOT) drawHUD();
+  else if (G.mode==='win'||G.mode==='lose') drawEnd();
+}
+let last=performance.now();
+function frame(now){
+  const dt=clamp((now-last)/1000,0,0.033); last=now;
+  update(dt); render();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- screenshot staging: ?shot=cover|kelp|city|storm|gate ---------- */
+(function setupShot(){
+  const q=new URLSearchParams(location.search).get('shot');
+  if (!q) return;
+  SHOT=q; G.mode='shot'; G.rescued=3; G.pearls=6; G.toastT=0;
+  if (q==='cover'){ turtle.x=2350; turtle.y=0; turtle.dir=1;
+    cam.x=turtle.x-500; cam.y=-452; }
+  else if (q==='kelp'){ turtle.x=5750; turtle.y=600; turtle.dir=1;
+    cam.x=turtle.x-560; cam.y=turtle.y-400; }
+  else if (q==='city'){ turtle.x=8200; turtle.y=780; turtle.dir=1;
+    cam.x=turtle.x-560; cam.y=turtle.y-390; }
+  else if (q==='storm'){ turtle.x=12100; turtle.y=0; turtle.dir=1; G.t=6.43; G.nextBolt=0.55;
+    cam.x=turtle.x-560; cam.y=-452; }
+  else if (q==='gate'){ turtle.x=15080; turtle.y=0; turtle.dir=1;
+    G.gateOpen=true; G.nightLeft=40; cam.x=14630; cam.y=-452; }
+  cam.x=clamp(cam.x,0,WORLD_W-VW); cam.y=clamp(cam.y,-520,SEABED-VH+170);
+})();
+window.__tb={ G, turtle, cam, resetGame, tryRescue, tryPulse, pearls, castaways };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
